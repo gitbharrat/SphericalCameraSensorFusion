@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spherical-camera-sensor-fusion"
+version = "0.1.0"
+description = "Project LiDAR into 360-degree images and create colorized point clouds."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Bharat Khanna" }]
+dependencies = [
+    "numpy>=2.0",
+    "opencv-python-headless>=4.10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "flake8>=7.1",
+    "pylint>=3.3",
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+]
+viewer = [
+    "open3d>=0.19; python_version < '3.13'",
+]
+
+[project.scripts]
+spherical-camera-sensor-fusion = "spherical_camera_sensor_fusion.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+spherical_camera_sensor_fusion = ["visualization/viewer.html"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-config --strict-markers -q"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["spherical_camera_sensor_fusion"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.pylint.main]
+jobs = 1
+persistent = false
+py-version = "3.11"
+recursive = true
+
+[tool.pylint.basic]
+module-rgx = "^([a-z][a-z0-9_]*|[0-9]{2}_[a-z][a-z0-9_]*)$"
+
+[tool.pylint.format]
+max-line-length = 88
+
+[tool.pylint.design]
+max-args = 5
+max-locals = 15

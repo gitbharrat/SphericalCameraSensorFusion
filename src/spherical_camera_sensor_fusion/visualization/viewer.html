@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: rgba(20, 24, 30, 0.92);
+    --line: #2a323d;
+    --text: #e6ebf2;
+    --muted: #8b97a8;
+    --accent: #4da3ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    overflow: hidden;
+  }
+  #scene { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  #scene.dragging { cursor: grabbing; }
+  #panel {
+    position: fixed; top: 16px; left: 16px; width: 260px; padding: 16px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    backdrop-filter: blur(8px);
+  }
+  h1 { margin: 0 0 2px; font-size: 15px; letter-spacing: .2px; }
+  .sub { margin: 0 0 14px; color: var(--muted); font-size: 12px; }
+  .row { margin-bottom: 13px; }
+  label { display: flex; justify-content: space-between; margin-bottom: 5px; color: var(--muted); }
+  label b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .modes { display: flex; gap: 6px; }
+  .modes button {
+    flex: 1; padding: 7px 0; font: inherit; color: var(--muted); cursor: pointer;
+    background: #161b22; border: 1px solid var(--line); border-radius: 6px;
+  }
+  .modes button.on { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: 600; }
+  #reset {
+    width: 100%; padding: 8px 0; font: inherit; color: var(--text); cursor: pointer;
+    background: #161b22; border: 1px solid var(--line); border-radius: 6px;
+  }
+  #reset:hover, .modes button:not(.on):hover { border-color: var(--accent); color: var(--text); }
+  .hint {
+    display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 12px;
+    color: var(--muted); font-size: 11px;
+  }
+  kbd {
+    padding: 1px 5px; background: #161b22; border: 1px solid var(--line);
+    border-radius: 4px; font: inherit; font-size: 10px;
+  }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="panel">
+  <h1>__TITLE__</h1>
+  <p class="sub"><b id="shown">0</b> / __POINT_COUNT__ points</p>
+
+  <div class="row">
+    <label>Color</label>
+    <div class="modes">
+      <button id="mode-rgb" class="on">Camera RGB</button>
+      <button id="mode-range">Range</button>
+    </div>
+  </div>
+
+  <div class="row">
+    <label>Point size <b id="size-val">2.0</b></label>
+    <input id="size" type="range" min="1" max="8" step="0.5" value="2">
+  </div>
+
+  <div class="row">
+    <label>Max range <b id="range-val">__MAX_RANGE__ m</b></label>
+    <input id="range" type="range" min="1" max="__MAX_RANGE__" step="1" value="__MAX_RANGE__">
+  </div>
+
+  <button id="reset">Reset view</button>
+  <div class="hint">
+    <span><kbd>drag</kbd> orbit</span>
+    <span><kbd>scroll</kbd> zoom</span>
+    <span><kbd>shift</kbd>+<kbd>drag</kbd> pan</span>
+  </div>
+</div>
+
+<script>
+const POINT_COUNT = __POINT_COUNT__;
+const DATA = {
+  xyz: "__XYZ_B64__",
+  rgb: "__RGB_B64__",
+  range: "__RANGE_RGB_B64__"
+};
+
+function decodeBytes(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+const positions = new Float32Array(decodeBytes(DATA.xyz).buffer);
+const colorsRgb = decodeBytes(DATA.rgb);
+const colorsRange = decodeBytes(DATA.range);
+
+/* ---------- vector and matrix helpers (column-major, WebGL order) ---------- */
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0]
+];
+function normalize(v) {
+  const n = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / n, v[1] / n, v[2] / n];
+}
+
+function perspective(fovY, aspect, near, far) {
+  const f = 1 / Math.tan(fovY / 2);
+  const d = near - far;
+  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / d, -1, 0, 0, 2 * far * near / d, 0];
+}
+
+function lookAt(eye, center, up) {
+  const z = normalize(sub(eye, center));
+  const x = normalize(cross(up, z));
+  const y = cross(z, x);
+  return [
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    -dot(x, eye), -dot(y, eye), -dot(z, eye), 1
+  ];
+}
+
+function multiply(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
+      out[c * 4 + r] = sum;
+    }
+  }
+  return out;
+}
+
+/* ---------- shaders ---------- */
+const VERTEX_SRC = `
+attribute vec3 aPosition;
+attribute vec3 aColorRgb;
+attribute vec3 aColorRange;
+uniform mat4 uMvp;
+uniform float uPointSize;
+uniform float uMaxRange;
+uniform float uRangeMode;
+varying vec3 vColor;
+void main() {
+  if (length(aPosition) > uMaxRange) {
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
+  gl_Position = uMvp * vec4(aPosition, 1.0);
+  gl_PointSize = uPointSize;
+  vColor = mix(aColorRgb, aColorRange, uRangeMode);
+}`;
+
+const FRAGMENT_SRC = `
+precision mediump float;
+varying vec3 vColor;
+void main() {
+  vec2 offset = gl_PointCoord - vec2(0.5);
+  if (dot(offset, offset) > 0.25) discard;
+  gl_FragColor = vec4(vColor, 1.0);
+}`;
+
+const canvas = document.getElementById("scene");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: false });
+if (!gl) {
+  document.body.innerHTML = "<p style='padding:40px'>WebGL is unavailable in this browser.</p>";
+  throw new Error("WebGL unavailable");
+}
+
+function compile(type, source) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+
+const program = gl.createProgram();
+gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SRC));
+gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAGMENT_SRC));
+gl.linkProgram(program);
+gl.useProgram(program);
+
+function bindAttribute(name, data, size, type, normalized) {
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  const location = gl.getAttribLocation(program, name);
+  gl.enableVertexAttribArray(location);
+  gl.vertexAttribPointer(location, size, type, normalized, 0, 0);
+}
+
+bindAttribute("aPosition", positions, 3, gl.FLOAT, false);
+bindAttribute("aColorRgb", colorsRgb, 3, gl.UNSIGNED_BYTE, true);
+bindAttribute("aColorRange", colorsRange, 3, gl.UNSIGNED_BYTE, true);
+
+const uniforms = {
+  mvp: gl.getUniformLocation(program, "uMvp"),
+  pointSize: gl.getUniformLocation(program, "uPointSize"),
+  maxRange: gl.getUniformLocation(program, "uMaxRange"),
+  rangeMode: gl.getUniformLocation(program, "uRangeMode")
+};
+
+gl.enable(gl.DEPTH_TEST);
+gl.clearColor(0.043, 0.051, 0.063, 1.0);
+
+/* ---------- scene framing: median centre, robust radius ---------- */
+function medianCentre() {
+  const step = Math.max(1, Math.floor(POINT_COUNT / 4000));
+  const axes = [[], [], []];
+  for (let i = 0; i < POINT_COUNT; i += step) {
+    for (let a = 0; a < 3; a++) axes[a].push(positions[i * 3 + a]);
+  }
+  return axes.map((values) => {
+    values.sort((p, q) => p - q);
+    return values[Math.floor(values.length / 2)];
+  });
+}
+
+const CENTRE = medianCentre();
+const DISPLAY_RANGE = Number("__MAX_RANGE__");
+const HOME = {
+  azimuth: -1.05,
+  elevation: 0.42,
+  distance: Math.max(2, DISPLAY_RANGE * 0.72)
+};
+const view = { ...HOME, target: [...CENTRE] };
+
+const state = { pointSize: 2, maxRange: DISPLAY_RANGE, rangeMode: 0 };
+
+function eyePosition() {
+  const horizontal = Math.cos(view.elevation) * view.distance;
+  return [
+    view.target[0] + horizontal * Math.cos(view.azimuth),
+    view.target[1] + horizontal * Math.sin(view.azimuth),
+    view.target[2] + Math.sin(view.elevation) * view.distance
+  ];
+}
+
+function resize() {
+  const ratio = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(canvas.clientWidth * ratio);
+  canvas.height = Math.floor(canvas.clientHeight * ratio);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+
+function render() {
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const aspect = canvas.width / Math.max(canvas.height, 1);
+  const mvp = multiply(
+    perspective(Math.PI / 4, aspect, 0.05, 5000),
+    lookAt(eyePosition(), view.target, [0, 0, 1])
+  );
+  gl.uniformMatrix4fv(uniforms.mvp, false, mvp);
+  gl.uniform1f(uniforms.pointSize, state.pointSize * Math.min(window.devicePixelRatio || 1, 2));
+  gl.uniform1f(uniforms.maxRange, state.maxRange);
+  gl.uniform1f(uniforms.rangeMode, state.rangeMode);
+  gl.drawArrays(gl.POINTS, 0, POINT_COUNT);
+}
+
+function draw() {
+  resize();
+  render();
+}
+
+/* ---------- pointer interaction ---------- */
+let dragging = null;
+
+canvas.addEventListener("pointerdown", (event) => {
+  dragging = { x: event.clientX, y: event.clientY, pan: event.shiftKey || event.button === 2 };
+  canvas.setPointerCapture(event.pointerId);
+  canvas.classList.add("dragging");
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  if (!dragging) return;
+  const dx = event.clientX - dragging.x;
+  const dy = event.clientY - dragging.y;
+  dragging.x = event.clientX;
+  dragging.y = event.clientY;
+  if (dragging.pan) {
+    panBy(dx, dy);
+  } else {
+    view.azimuth -= dx * 0.006;
+    view.elevation = Math.max(-1.5, Math.min(1.5, view.elevation + dy * 0.006));
+  }
+  draw();
+});
+
+function panBy(dx, dy) {
+  const forward = normalize(sub(view.target, eyePosition()));
+  const right = normalize(cross(forward, [0, 0, 1]));
+  const up = cross(right, forward);
+  const scale = view.distance * 0.0016;
+  for (let a = 0; a < 3; a++) {
+    view.target[a] += (-right[a] * dx + up[a] * dy) * scale;
+  }
+}
+
+function endDrag(event) {
+  dragging = null;
+  canvas.classList.remove("dragging");
+  if (event.pointerId !== undefined && canvas.hasPointerCapture(event.pointerId)) {
+    canvas.releasePointerCapture(event.pointerId);
+  }
+}
+
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+
+canvas.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  view.distance = Math.max(0.4, Math.min(600, view.distance * Math.exp(event.deltaY * 0.0012)));
+  draw();
+}, { passive: false });
+
+/* ---------- controls ---------- */
+const shownLabel = document.getElementById("shown");
+
+function updateShown() {
+  let visible = 0;
+  for (let i = 0; i < POINT_COUNT; i++) {
+    const x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+    if (Math.hypot(x, y, z) <= state.maxRange) visible++;
+  }
+  shownLabel.textContent = visible.toLocaleString();
+}
+
+function setMode(rangeMode) {
+  state.rangeMode = rangeMode;
+  document.getElementById("mode-rgb").classList.toggle("on", rangeMode === 0);
+  document.getElementById("mode-range").classList.toggle("on", rangeMode === 1);
+  draw();
+}
+
+document.getElementById("mode-rgb").onclick = () => setMode(0);
+document.getElementById("mode-range").onclick = () => setMode(1);
+
+document.getElementById("size").oninput = (event) => {
+  state.pointSize = Number(event.target.value);
+  document.getElementById("size-val").textContent = state.pointSize.toFixed(1);
+  draw();
+};
+
+document.getElementById("range").oninput = (event) => {
+  state.maxRange = Number(event.target.value);
+  document.getElementById("range-val").textContent = state.maxRange + " m";
+  updateShown();
+  draw();
+};
+
+document.getElementById("reset").onclick = () => {
+  Object.assign(view, HOME, { target: [...CENTRE] });
+  draw();
+};
+
+window.addEventListener("resize", draw);
+updateShown();
+draw();
+</script>
+</body>
+</html>
